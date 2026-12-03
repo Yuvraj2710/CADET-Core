@@ -24,6 +24,7 @@ namespace cadet
 			void registerDummyReaction(std::unordered_map<std::string, std::function<model::IDynamicReactionModel*()>>& reactions);
 			void registerMichaelisMentenReaction(std::unordered_map<std::string, std::function<model::IDynamicReactionModel*()>>& reactions);
 			void registerActivatedSludgeModelThreeReaction(std::unordered_map<std::string, std::function<model::IDynamicReactionModel* ()>>& reactions);
+			void registerThermodynamicReaction(std::unordered_map<std::string, std::function<model::IDynamicReactionModel*()>>& reactions);
 
 			void registerCrystallizationReaction(std::unordered_map<std::string, std::function<model::IDynamicReactionModel*()>>& reactions);
 		}
@@ -37,6 +38,7 @@ namespace cadet
 		model::reaction::registerMassActionLawReactionCrossPhase(_dynamicModels);
 		model::reaction::registerMichaelisMentenReaction(_dynamicModels);
 		model::reaction::registerActivatedSludgeModelThreeReaction(_dynamicModels);
+		model::reaction::registerThermodynamicReaction(_dynamicModels);
 
 		model::reaction::registerCrystallizationReaction(_dynamicModels);
 	}

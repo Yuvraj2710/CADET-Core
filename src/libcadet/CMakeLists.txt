@@ -127,6 +127,7 @@ set(LIBCADET_REACTIONMODEL_SOURCES
 	${CMAKE_SOURCE_DIR}/src/libcadet/model/reaction/MichaelisMentenReaction.cpp
 	${CMAKE_SOURCE_DIR}/src/libcadet/model/reaction/ActivatedSludgeModelThree.cpp
 	${CMAKE_SOURCE_DIR}/src/libcadet/model/reaction/CrystallizationReaction.cpp
+	${CMAKE_SOURCE_DIR}/src/libcadet/model/reaction/ThermodynamicReaction.cpp
 )
 
 # LIBCADET_SOURCES holds all source files for LIBCADET target
