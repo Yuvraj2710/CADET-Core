@@ -98,7 +98,8 @@ namespace
 	{
 		Ideal = 0,        //!< gamma_i = 1
 		DebyeHueckel = 1, //!< Extended Debye-Hueckel, usable up to about 100 mol/m^3
-		Davies = 2        //!< Davies equation, usable up to about 500 mol/m^3
+		Davies = 2,       //!< Davies equation, usable up to about 500 mol/m^3
+		SIT = 3           //!< Specific ion interaction theory, usable up to about 3500 mol/m^3
 	};
 
 	constexpr double LN10 = 2.302585092994046;
@@ -106,19 +107,56 @@ namespace
 	constexpr double DefaultDebyeHueckelA = 0.509; //!< Water at 25 degC
 	constexpr double DefaultDebyeHueckelB = 3.28e9; //!< Water at 25 degC [1/m]
 	constexpr double DefaultIonDiameter = 3.0e-10;  //!< [m]
+	constexpr double DefaultSitBa = 1.5; //!< B a of the SIT Debye-Hueckel term [(kg/mol)^(1/2)]
 
 	/**
-	 * @brief Registers a matrix-valued parameter (row-major storage) with components as rows
+	 * @brief Registers rows of a matrix-valued parameter (row-major storage) with components as rows
+	 * @param [in] rows First element of the first row
+	 * @param [in] nRows Number of rows, one per component
+	 * @param [in] nCols Number of columns, one per reaction
 	 */
-	inline void registerCompRowMatrix(std::unordered_map<ParameterId, active*>& parameters, UnitOpIdx unitOpIdx,
-		ParticleTypeIdx parTypeIdx, const std::string& paramName, cadet::linalg::ActiveDenseMatrix& mat)
+	inline void registerCompRows(std::unordered_map<ParameterId, active*>& parameters, UnitOpIdx unitOpIdx,
+		ParticleTypeIdx parTypeIdx, const std::string& paramName, active* rows, unsigned int nRows, unsigned int nCols)
 	{
 		const cadet::StringHash hashName = cadet::hashStringRuntime(paramName);
-		cadet::registerParam2DArray(parameters, mat.data(), mat.elements(), [=](bool multi, unsigned int row, unsigned int col)
+		cadet::registerParam2DArray(parameters, rows, nRows * nCols, [=](bool multi, unsigned int row, unsigned int col)
 			{
 				return cadet::makeParamId(hashName, unitOpIdx, row, parTypeIdx, cadet::BoundStateIndep, col, cadet::SectionIndep);
 			},
-			mat.columns()
+			nCols
+		);
+	}
+
+	/**
+	 * @brief Registers rows of a matrix-valued parameter (row-major storage) with bound states as rows
+	 * @details The rows run over the bound states of one component after the other, so a component
+	 *          without bound states has no row.
+	 * @param [in] rows First element of the first row
+	 * @param [in] nCols Number of columns, one per reaction
+	 * @param [in] nComp Number of components
+	 * @param [in] nBound Number of bound states of each component
+	 */
+	inline void registerBoundStateRows(std::unordered_map<ParameterId, active*>& parameters, UnitOpIdx unitOpIdx,
+		ParticleTypeIdx parTypeIdx, const std::string& paramName, active* rows, unsigned int nCols,
+		unsigned int nComp, unsigned int const* nBound)
+	{
+		std::vector<unsigned int> rowComp;
+		std::vector<unsigned int> rowBound;
+		for (unsigned int comp = 0; comp < nComp; ++comp)
+		{
+			for (unsigned int bnd = 0; bnd < nBound[comp]; ++bnd)
+			{
+				rowComp.push_back(comp);
+				rowBound.push_back(bnd);
+			}
+		}
+
+		const cadet::StringHash hashName = cadet::hashStringRuntime(paramName);
+		cadet::registerParam2DArray(parameters, rows, static_cast<unsigned int>(rowComp.size()) * nCols, [&](bool multi, unsigned int row, unsigned int col)
+			{
+				return cadet::makeParamId(hashName, unitOpIdx, rowComp[row], parTypeIdx, rowBound[row], col, cadet::SectionIndep);
+			},
+			nCols
 		);
 	}
 
@@ -130,8 +168,10 @@ namespace
 			return ActivityModel::DebyeHueckel;
 		if (name == "DAVIES")
 			return ActivityModel::Davies;
+		if (name == "SIT")
+			return ActivityModel::SIT;
 
-		throw InvalidParameterException("Unknown THERMO_ACTIVITY_MODEL " + name + " (expected IDEAL, DEBYE_HUECKEL or DAVIES)");
+		throw InvalidParameterException("Unknown THERMO_ACTIVITY_MODEL " + name + " (expected IDEAL, DEBYE_HUECKEL, DAVIES or SIT)");
 	}
 
 	template <typename T>
@@ -142,10 +182,11 @@ namespace
 
 	/**
 	 * @brief Evaluates the ionic strength dependent shape function of the activity model
-	 * @details Both supported models write @f$ \log_{10} \gamma_i = -A z_i^2 g(I) @f$ and
-	 *          differ only in @f$ g @f$. Davies uses @f$ \sqrt{I}/(1+\sqrt{I}) - 0.3 I @f$,
-	 *          extended Debye-Hueckel uses @f$ \sqrt{I}/(1+\kappa\sqrt{I}) @f$ with
-	 *          @f$ \kappa = B a @f$. The ionic strength is passed on a molar basis.
+	 * @details The supported models write @f$ \log_{10} \gamma_i = -A z_i^2 g(I) @f$, which SIT
+	 *          extends by its interaction sum, and differ in @f$ g @f$. Davies uses
+	 *          @f$ \sqrt{I}/(1+\sqrt{I}) - 0.3 I @f$, extended Debye-Hueckel and SIT use
+	 *          @f$ \sqrt{I}/(1+\kappa\sqrt{I}) @f$ with @f$ \kappa = B a @f$, which SIT sets
+	 *          to 1.5. The ionic strength is passed on a molar basis.
 	 * @param [in] model Activity model
 	 * @param [in] ionicStrengthMolar Ionic strength [mol/L]
 	 * @param [in] kappa Product of the Debye-Hueckel @f$ B @f$ and the ion diameter
@@ -259,19 +300,34 @@ namespace
  *            can describe a reaction that relaxes towards the wrong equilibrium.
  *          - The activity coefficients follow the local composition through the ionic
  *            strength @f$ I = I_{bg} + \tfrac12 \sum_i c_i z_i^2 @f$, which is what lets a
- *            reaction respond to a salt gradient travelling through the column.
+ *            reaction respond to a salt gradient travelling through the column. SIT adds
+ *            @f$ \sum_k \varepsilon_{ik} c_k / 1000 @f$ to @f$ \log_{10} \gamma_i @f$, the
+ *            interaction of each ion with those of opposite charge, which holds the
+ *            coefficients to a few mol/L of salt.
  *
  *          Reactions marked rapid (@c IS_KINETIC = 0) contribute the algebraic constraint
  *          @f$ \prod_i a_i^{e^f_i} - K^{-1} \prod_i a_i^{e^r_i} = 0 @f$ instead of a rate,
  *          and are closed by the conserved moiety reformulation of the hosting model.
+ *
+ *          A reaction acts on the liquid (@c THERMO_STOICHIOMETRY), on the bound states of a
+ *          particle type (@c THERMO_STOICHIOMETRY_SOLID), or on both at once. Bound states take
+ *          ideal activities @f$ a_j = q_j / q^\circ_j @f$, as the activity models describe ions in
+ *          solution. Across the phases the rate is per volume of liquid and a bound state receives
+ *          @f$ \beta \nu_j \varphi @f$, with @f$ \beta @f$ the liquid volume per solid volume
+ *          (@c THERMO_PHASE_RATIO), so that what one phase loses the other gains. Rapid
+ *          equilibrium is available in the liquid only, as the hosting models implement it there.
+ *
+ *          Internally the rows of the stoichiometric and exponent matrices run over the states
+ *          the reaction acts on: the components of the liquid, if any, followed by the bound
+ *          states, if any.
  */
 template <class ParamHandler_t>
 class ThermodynamicReactionBase : public DynamicReactionModelBase
 {
 public:
 
-	ThermodynamicReactionBase() : _activityModel(ActivityModel::Ideal), _dhA(DefaultDebyeHueckelA),
-		_dhKappa(DefaultDebyeHueckelB * DefaultIonDiameter), _ionicStrengthBg(0.0), _temperature(298.15) { }
+	ThermodynamicReactionBase() : _nLiquidRows(0), _nSolidRows(0), _phaseRatio(1.0), _activityModel(ActivityModel::Ideal),
+		_dhA(DefaultDebyeHueckelA), _dhKappa(DefaultDebyeHueckelB * DefaultIonDiameter), _ionicStrengthBg(0.0), _temperature(298.15) { }
 
 	virtual ~ThermodynamicReactionBase() CADET_NOEXCEPT { }
 
@@ -285,29 +341,74 @@ public:
 	virtual unsigned int workspaceSize(unsigned int nComp, unsigned int totalNumBoundStates, unsigned int const* nBoundStates) const CADET_NOEXCEPT
 	{
 		const unsigned int nStates = nComp + totalNumBoundStates;
-		// Fluxes, plus activity coefficients and activities, plus the double precision
-		// scratch the analytic Jacobian needs for two power product gradients.
+		// The residual needs the fluxes, and the state, activity coefficients and activities of
+		// every state. The analytic Jacobian needs the same three in double precision, the
+		// gradient and the scratch of two power product gradients. Every array may need up to
+		// its alignment in padding.
 		return _paramHandler.cacheSize(maxNumReactions(), nComp, totalNumBoundStates)
-			+ maxNumReactions() * sizeof(active)
-			+ 2 * nStates * sizeof(active)
-			+ 6 * nStates * sizeof(double);
+			+ maxNumReactions() * sizeof(active) + 3 * nStates * sizeof(active) + 4 * alignof(active)
+			+ 6 * nStates * sizeof(double) + alignof(double);
 	}
 
 	virtual bool configureModelDiscretization(IParameterProvider& paramProvider, unsigned int nComp, unsigned int const* nBound, unsigned int const* boundOffset)
 	{
 		DynamicReactionModelBase::configureModelDiscretization(paramProvider, nComp, nBound, boundOffset);
 
-		if (!paramProvider.exists("THERMO_STOICHIOMETRY"))
-			throw InvalidParameterException("Field THERMO_STOICHIOMETRY is required by " + std::string(identifier()));
+		const bool liquid = paramProvider.exists("THERMO_STOICHIOMETRY");
+		const bool solid = paramProvider.exists("THERMO_STOICHIOMETRY_SOLID");
+		if (!liquid && !solid)
+			throw InvalidParameterException("Field THERMO_STOICHIOMETRY or THERMO_STOICHIOMETRY_SOLID is required by " + std::string(identifier()));
 
-		const std::size_t numElements = paramProvider.numElements("THERMO_STOICHIOMETRY");
-		if ((numElements == 0) || (numElements % nComp != 0))
-			throw InvalidParameterException("Size of field THERMO_STOICHIOMETRY must be a positive multiple of NCOMP (" + std::to_string(nComp) + ")");
+		unsigned int nReactions = 0;
+		if (liquid)
+		{
+			const std::size_t numElements = paramProvider.numElements("THERMO_STOICHIOMETRY");
+			if ((numElements == 0) || (numElements % nComp != 0))
+				throw InvalidParameterException("Size of field THERMO_STOICHIOMETRY must be a positive multiple of NCOMP (" + std::to_string(nComp) + ")");
 
-		const unsigned int nReactions = numElements / nComp;
-		_stoichiometry.resize(nComp, nReactions);
-		_expFwd.resize(nComp, nReactions);
-		_expBwd.resize(nComp, nReactions);
+			nReactions = numElements / nComp;
+		}
+
+		if (solid)
+		{
+			const unsigned int nBoundTotal = static_cast<unsigned int>(_nTotalBoundStates);
+			if (nBoundTotal == 0)
+				throw InvalidParameterException("THERMO_STOICHIOMETRY_SOLID acts on bound states, but there are none here. "
+					"It belongs in a particle type with bound states, as a solid_reaction or a cross_phase_reaction");
+
+			const std::size_t numElements = paramProvider.numElements("THERMO_STOICHIOMETRY_SOLID");
+			if ((numElements == 0) || (numElements % nBoundTotal != 0))
+				throw InvalidParameterException("Size of field THERMO_STOICHIOMETRY_SOLID must be a positive multiple of the number of bound states ("
+					+ std::to_string(nBoundTotal) + ")");
+
+			const unsigned int nSolidReactions = numElements / nBoundTotal;
+			if (liquid && (nSolidReactions != nReactions))
+				throw InvalidParameterException("THERMO_STOICHIOMETRY and THERMO_STOICHIOMETRY_SOLID have to describe the same number of reactions, but describe "
+					+ std::to_string(nReactions) + " and " + std::to_string(nSolidReactions));
+
+			nReactions = nSolidReactions;
+		}
+
+		_nLiquidRows = liquid ? nComp : 0;
+		_nSolidRows = solid ? static_cast<unsigned int>(_nTotalBoundStates) : 0;
+
+		_stoichiometry.resize(_nLiquidRows + _nSolidRows, nReactions);
+		_expFwd.resize(_nLiquidRows + _nSolidRows, nReactions);
+		_expBwd.resize(_nLiquidRows + _nSolidRows, nReactions);
+
+		return true;
+	}
+
+	virtual bool configure(IParameterProvider& paramProvider, UnitOpIdx unitOpIdx, ParticleTypeIdx parTypeIdx)
+	{
+		if (!DynamicReactionModelBase::configure(paramProvider, unitOpIdx, parTypeIdx))
+			return false;
+
+		// The hosting models solve rapid equilibrium in the liquid only. Rejecting it here also
+		// catches a reaction on bound states placed among the liquid reactions by mistake.
+		if ((_nSolidRows > 0) && hasQuasiStationaryReactions())
+			throw InvalidParameterException("Rapid equilibrium (IS_KINETIC = 0) is available in the liquid only, so a reaction with "
+				"THERMO_STOICHIOMETRY_SOLID has to be kinetic. A large THERMO_KFWD relaxes onto the same equilibrium");
 
 		return true;
 	}
@@ -320,6 +421,10 @@ public:
 
 	virtual double getStoichiometry(unsigned int component, unsigned int reaction) const CADET_NOEXCEPT
 	{
+		// The conserved moieties are those of the liquid, which a reaction on bound states has no part in
+		if (component >= _nLiquidRows)
+			return 0.0;
+
 		return static_cast<double>(_stoichiometry.native(component, reaction));
 	}
 
@@ -328,16 +433,21 @@ public:
 protected:
 	ParamHandler_t _paramHandler; //!< Handles parameters and their dependence on external functions
 
-	linalg::ActiveDenseMatrix _stoichiometry;
+	linalg::ActiveDenseMatrix _stoichiometry; //!< One row per state the reaction acts on, liquid ones first
 	linalg::ActiveDenseMatrix _expFwd;
 	linalg::ActiveDenseMatrix _expBwd;
 
-	std::vector<double> _charge; //!< Charge number of each component
-	std::vector<double> _cRef;   //!< Reference concentration of each component [mol/m^3]
+	unsigned int _nLiquidRows; //!< Number of rows that are components of the liquid, NCOMP or 0
+	unsigned int _nSolidRows;  //!< Number of rows that are bound states, all of the particle type's or 0
+	double _phaseRatio;        //!< Liquid volume per solid volume, for a reaction across the phases
+
+	std::vector<double> _charge; //!< Charge number of each state, zero for the bound ones
+	std::vector<double> _cRef;   //!< Reference concentration of each state [mol/m^3 of its phase]
 
 	ActivityModel _activityModel;
 	double _dhA;             //!< Debye-Hueckel A parameter
 	double _dhKappa;         //!< Product of the Debye-Hueckel B parameter and the ion diameter
+	std::vector<double> _sitEpsilon; //!< SIT interaction coefficients, NCOMP x NCOMP row-major [kg/mol]
 	double _ionicStrengthBg; //!< Background ionic strength [mol/m^3]
 	double _temperature;     //!< Operating temperature [K], used to report activity model validity
 
@@ -348,29 +458,82 @@ protected:
 		_paramHandler.configure(paramProvider, maxNumReactions(), _nComp, _nBoundStates);
 		_paramHandler.registerParameters(_parameters, unitOpIdx, parTypeIdx, _nComp, _nBoundStates);
 
-		readMatrix(paramProvider, "THERMO_STOICHIOMETRY", _stoichiometry);
-		registerCompRowMatrix(_parameters, unitOpIdx, parTypeIdx, "THERMO_STOICHIOMETRY", _stoichiometry);
-
 		// Elementary kinetics are the default: a reactant enters the forward rate with its
 		// own stoichiometric coefficient, a product enters the backward rate with its own.
-		readExponentsOrDefault(paramProvider, "THERMO_EXPONENTS_FWD", _expFwd, true);
-		registerCompRowMatrix(_parameters, unitOpIdx, parTypeIdx, "THERMO_EXPONENTS_FWD", _expFwd);
-
-		readExponentsOrDefault(paramProvider, "THERMO_EXPONENTS_BWD", _expBwd, false);
-		registerCompRowMatrix(_parameters, unitOpIdx, parTypeIdx, "THERMO_EXPONENTS_BWD", _expBwd);
-
-		_charge = readComponentArrayOrDefault(paramProvider, "THERMO_CHARGE", 0.0);
-		_cRef = readComponentArrayOrDefault(paramProvider, "THERMO_CREF", DefaultCRef);
-
-		for (int c = 0; c < _nComp; ++c)
+		const unsigned int nReac = _stoichiometry.columns();
+		if (_nLiquidRows > 0)
 		{
-			if (_cRef[c] <= 0.0)
-				throw InvalidParameterException("THERMO_CREF has to be positive, but element " + std::to_string(c) + " is " + std::to_string(_cRef[c]));
+			readRows(paramProvider, "THERMO_STOICHIOMETRY", _stoichiometry, 0, _nLiquidRows);
+			readExponentRowsOrDefault(paramProvider, "THERMO_EXPONENTS_FWD", "THERMO_STOICHIOMETRY", _expFwd, 0, _nLiquidRows, true);
+			readExponentRowsOrDefault(paramProvider, "THERMO_EXPONENTS_BWD", "THERMO_STOICHIOMETRY", _expBwd, 0, _nLiquidRows, false);
+
+			registerCompRows(_parameters, unitOpIdx, parTypeIdx, "THERMO_STOICHIOMETRY", _stoichiometry.data(), _nLiquidRows, nReac);
+			registerCompRows(_parameters, unitOpIdx, parTypeIdx, "THERMO_EXPONENTS_FWD", _expFwd.data(), _nLiquidRows, nReac);
+			registerCompRows(_parameters, unitOpIdx, parTypeIdx, "THERMO_EXPONENTS_BWD", _expBwd.data(), _nLiquidRows, nReac);
 		}
+
+		if (_nSolidRows > 0)
+		{
+			readRows(paramProvider, "THERMO_STOICHIOMETRY_SOLID", _stoichiometry, _nLiquidRows, _nSolidRows);
+			readExponentRowsOrDefault(paramProvider, "THERMO_EXPONENTS_FWD_SOLID", "THERMO_STOICHIOMETRY_SOLID", _expFwd, _nLiquidRows, _nSolidRows, true);
+			readExponentRowsOrDefault(paramProvider, "THERMO_EXPONENTS_BWD_SOLID", "THERMO_STOICHIOMETRY_SOLID", _expBwd, _nLiquidRows, _nSolidRows, false);
+
+			const unsigned int first = _nLiquidRows * nReac;
+			registerBoundStateRows(_parameters, unitOpIdx, parTypeIdx, "THERMO_STOICHIOMETRY_SOLID", _stoichiometry.data() + first, nReac, _nComp, _nBoundStates);
+			registerBoundStateRows(_parameters, unitOpIdx, parTypeIdx, "THERMO_EXPONENTS_FWD_SOLID", _expFwd.data() + first, nReac, _nComp, _nBoundStates);
+			registerBoundStateRows(_parameters, unitOpIdx, parTypeIdx, "THERMO_EXPONENTS_BWD_SOLID", _expBwd.data() + first, nReac, _nComp, _nBoundStates);
+		}
+
+		// Bound states carry no charge here: their activities are ideal, and the ionic strength
+		// is that of the liquid
+		const unsigned int nStates = _nLiquidRows + _nSolidRows;
+		_charge.assign(nStates, 0.0);
+		_cRef.assign(nStates, DefaultCRef);
+		if (_nLiquidRows > 0)
+		{
+			const std::vector<double> charge = readArrayOrDefault(paramProvider, "THERMO_CHARGE", _nLiquidRows, 0.0, "component");
+			const std::vector<double> cRef = readArrayOrDefault(paramProvider, "THERMO_CREF", _nLiquidRows, DefaultCRef, "component");
+			std::copy(charge.begin(), charge.end(), _charge.begin());
+			std::copy(cRef.begin(), cRef.end(), _cRef.begin());
+		}
+		if (_nSolidRows > 0)
+		{
+			const std::vector<double> cRef = readArrayOrDefault(paramProvider, "THERMO_CREF_SOLID", _nSolidRows, DefaultCRef, "bound state");
+			std::copy(cRef.begin(), cRef.end(), _cRef.begin() + _nLiquidRows);
+		}
+
+		for (unsigned int c = 0; c < nStates; ++c)
+		{
+			if (_cRef[c] > 0.0)
+				continue;
+
+			const bool bound = (c >= _nLiquidRows);
+			throw InvalidParameterException(std::string(bound ? "THERMO_CREF_SOLID" : "THERMO_CREF") + " has to be positive, but element "
+				+ std::to_string(bound ? c - _nLiquidRows : c) + " is " + std::to_string(_cRef[c]));
+		}
+
+		// Across the phases one rate enters two balances, each on the volume of its own phase
+		_phaseRatio = 1.0;
+		if ((_nLiquidRows > 0) && (_nSolidRows > 0))
+		{
+			if (!paramProvider.exists("THERMO_PHASE_RATIO"))
+				throw InvalidParameterException("Field THERMO_PHASE_RATIO, the liquid volume per solid volume, is required by a reaction across the phases");
+
+			_phaseRatio = paramProvider.getDouble("THERMO_PHASE_RATIO");
+			if (_phaseRatio <= 0.0)
+				throw InvalidParameterException("THERMO_PHASE_RATIO has to be positive, but is " + std::to_string(_phaseRatio));
+		}
+		else if (paramProvider.exists("THERMO_PHASE_RATIO"))
+			throw InvalidParameterException("THERMO_PHASE_RATIO applies to a reaction across the phases, which has both THERMO_STOICHIOMETRY "
+				"and THERMO_STOICHIOMETRY_SOLID");
 
 		_activityModel = paramProvider.exists("THERMO_ACTIVITY_MODEL")
 			? parseActivityModel(paramProvider.getString("THERMO_ACTIVITY_MODEL"))
 			: ActivityModel::Ideal;
+
+		if ((_nLiquidRows == 0) && (_activityModel != ActivityModel::Ideal))
+			throw InvalidParameterException("THERMO_ACTIVITY_MODEL describes ions in the liquid, but this reaction acts on bound states only, "
+				"whose activities are ideal");
 
 		_ionicStrengthBg = paramProvider.exists("THERMO_IONIC_STRENGTH_BG")
 			? paramProvider.getDouble("THERMO_IONIC_STRENGTH_BG") : 0.0;
@@ -387,11 +550,21 @@ protected:
 		const double ionDiameter = paramProvider.exists("THERMO_DH_A_ION") ? paramProvider.getDouble("THERMO_DH_A_ION") : DefaultIonDiameter;
 		_dhKappa = dhB * ionDiameter;
 
+		_sitEpsilon.assign(_nComp * _nComp, 0.0);
+		if (_activityModel == ActivityModel::SIT)
+		{
+			// The NEA keeps B a at 1.5 at every temperature and lets epsilon absorb the rest
+			_dhKappa = paramProvider.exists("THERMO_SIT_BA") ? paramProvider.getDouble("THERMO_SIT_BA") : DefaultSitBa;
+			_sitEpsilon = readInteractionMatrix(paramProvider, "THERMO_SIT_EPSILON");
+		}
+
 		if (_activityModel != ActivityModel::Ideal)
 		{
 			const bool chargedSpeciesPresent = std::any_of(_charge.begin(), _charge.end(),
 				[](double z) { return z != 0.0; });
-			if (!chargedSpeciesPresent)
+			const bool interactionsPresent = std::any_of(_sitEpsilon.begin(), _sitEpsilon.end(),
+				[](double e) { return e != 0.0; });
+			if (!chargedSpeciesPresent && !interactionsPresent)
 				LOG(Warning) << identifier() << ": an activity model is selected but THERMO_CHARGE is zero for every "
 					"component, so the activity coefficients stay at unity. Set the charge numbers to enable the correction.";
 
@@ -405,48 +578,93 @@ protected:
 		return true;
 	}
 
-	void readMatrix(IParameterProvider& paramProvider, const std::string& name, linalg::ActiveDenseMatrix& mat) const
+	/**
+	 * @brief Reads rows of a matrix from a field that holds exactly those rows
+	 * @param [in] firstRow First row of @p mat to fill
+	 * @param [in] nRows Number of rows the field holds
+	 */
+	void readRows(IParameterProvider& paramProvider, const std::string& name, linalg::ActiveDenseMatrix& mat,
+		unsigned int firstRow, unsigned int nRows) const
 	{
 		const std::vector<double> values = paramProvider.getDoubleArray(name);
-		if (static_cast<int>(values.size()) != mat.elements())
-			throw InvalidParameterException(name + " has changed size (expected " + std::to_string(mat.elements()) + " elements)");
+		const std::size_t count = static_cast<std::size_t>(nRows) * mat.columns();
+		if (values.size() != count)
+			throw InvalidParameterException(name + " has changed size (expected " + std::to_string(count) + " elements)");
 
-		std::copy(values.begin(), values.end(), mat.data());
+		std::copy(values.begin(), values.end(), mat.data() + static_cast<std::size_t>(firstRow) * mat.columns());
 	}
 
 	/**
-	 * @brief Reads a reaction order matrix, defaulting to elementary kinetics
+	 * @brief Reads rows of a reaction order matrix, defaulting to elementary kinetics
+	 * @param [in] stoichiometryName Field that holds the stoichiometric coefficients of the same rows
+	 * @param [in] firstRow First row of @p mat to fill
+	 * @param [in] nRows Number of rows the field holds
 	 * @param [in] reactants @c true to default to the reactant side, @c false for the product side
 	 */
-	void readExponentsOrDefault(IParameterProvider& paramProvider, const std::string& name,
-		linalg::ActiveDenseMatrix& mat, bool reactants) const
+	void readExponentRowsOrDefault(IParameterProvider& paramProvider, const std::string& name, const std::string& stoichiometryName,
+		linalg::ActiveDenseMatrix& mat, unsigned int firstRow, unsigned int nRows, bool reactants) const
 	{
+		const std::size_t first = static_cast<std::size_t>(firstRow) * mat.columns();
+		const std::size_t count = static_cast<std::size_t>(nRows) * mat.columns();
+
 		if (paramProvider.exists(name))
 		{
 			const std::vector<double> values = paramProvider.getDoubleArray(name);
-			if (static_cast<int>(values.size()) != _stoichiometry.elements())
-				throw InvalidParameterException("Expected " + name + " and THERMO_STOICHIOMETRY to be of the same size (" + std::to_string(_stoichiometry.elements()) + ")");
+			if (values.size() != count)
+				throw InvalidParameterException("Expected " + name + " and " + stoichiometryName + " to be of the same size (" + std::to_string(count) + ")");
 
 			if (std::any_of(values.begin(), values.end(), [](double v) { return v < 0.0; }))
 				throw InvalidParameterException(name + " has to be non-negative");
 
-			std::copy(values.begin(), values.end(), mat.data());
+			std::copy(values.begin(), values.end(), mat.data() + first);
 			return;
 		}
 
 		const double sign = reactants ? -1.0 : 1.0;
-		std::transform(_stoichiometry.data(), _stoichiometry.data() + _stoichiometry.elements(), mat.data(),
+		std::transform(_stoichiometry.data() + first, _stoichiometry.data() + first + count, mat.data() + first,
 			[sign](const active& v) { return std::max(0.0, sign * static_cast<double>(v)); });
 	}
 
-	std::vector<double> readComponentArrayOrDefault(IParameterProvider& paramProvider, const std::string& name, double defaultValue) const
+	/**
+	 * @brief Reads a symmetric NCOMP x NCOMP matrix of pair interaction coefficients
+	 * @details Required with SIT, since without it the model would reduce to Debye-Hueckel
+	 *          without saying so. A pair holds in both orders, so the matrix has to be symmetric.
+	 */
+	std::vector<double> readInteractionMatrix(IParameterProvider& paramProvider, const std::string& name) const
 	{
 		if (!paramProvider.exists(name))
-			return std::vector<double>(_nComp, defaultValue);
+			throw InvalidParameterException("Field " + name + " is required by THERMO_ACTIVITY_MODEL SIT");
+
+		const std::vector<double> values = paramProvider.getDoubleArray(name);
+		if (values.size() != static_cast<std::size_t>(_nComp * _nComp))
+			throw InvalidParameterException("Expected " + name + " to have NCOMP^2 (" + std::to_string(_nComp * _nComp) + ") elements");
+
+		for (int i = 0; i < _nComp; ++i)
+		{
+			for (int k = i + 1; k < _nComp; ++k)
+			{
+				if (values[i * _nComp + k] != values[k * _nComp + i])
+					throw InvalidParameterException(name + " has to be symmetric, but elements (" + std::to_string(i) + ", "
+						+ std::to_string(k) + ") and (" + std::to_string(k) + ", " + std::to_string(i) + ") differ");
+			}
+		}
+
+		return values;
+	}
+
+	/**
+	 * @brief Reads an array with one element per state, or fills it with a default
+	 * @param [in] perWhat What each element belongs to, for the error message
+	 */
+	std::vector<double> readArrayOrDefault(IParameterProvider& paramProvider, const std::string& name, unsigned int size,
+		double defaultValue, const std::string& perWhat) const
+	{
+		if (!paramProvider.exists(name))
+			return std::vector<double>(size, defaultValue);
 
 		std::vector<double> values = paramProvider.getDoubleArray(name);
-		if (static_cast<int>(values.size()) != _nComp)
-			throw InvalidParameterException("Expected " + name + " to have NCOMP (" + std::to_string(_nComp) + ") elements");
+		if (values.size() != size)
+			throw InvalidParameterException("Expected " + name + " to have " + std::to_string(size) + " elements, one per " + perWhat);
 
 		return values;
 	}
@@ -455,7 +673,8 @@ protected:
 	 * @brief Computes activity coefficients and activities for one cell
 	 * @details Writes @f$ \gamma_i @f$ and @f$ a_i = \gamma_i c_i / c^\circ_i @f$. The ionic
 	 *          strength is formed once from the whole local composition, so every reaction in
-	 *          the cell sees the same @f$ I @f$.
+	 *          the cell sees the same @f$ I @f$. Bound states have no charge and stay ideal.
+	 * @param [in] nStates Number of states, all rows of the reaction
 	 */
 	template <typename ValueType, typename StateType>
 	void computeActivities(unsigned int nStates, StateType const* y, ValueType* gamma, ValueType* activity) const
@@ -477,18 +696,39 @@ protected:
 				ionicStrength += 0.5 * _charge[c] * _charge[c] * static_cast<ValueType>(y[c]);
 		}
 
-		// Debye-Hueckel and Davies are both formulated on a molar ionic strength
+		// Debye-Hueckel, Davies and SIT are all formulated on a molar ionic strength
 		const ValueType shape = activityShape<ValueType>(_activityModel, ionicStrength / 1000.0, _dhKappa);
 
 		for (unsigned int c = 0; c < nStates; ++c)
 		{
-			if (_charge[c] == 0.0)
+			if ((_activityModel == ActivityModel::SIT) && (c < _nLiquidRows))
+				gamma[c] = adExp(-LN10 * _dhA * _charge[c] * _charge[c] * shape + LN10 * interactionSum<ValueType>(c, y));
+			else if (_charge[c] == 0.0)
 				gamma[c] = 1.0;
 			else
 				gamma[c] = adExp(-LN10 * _dhA * _charge[c] * _charge[c] * shape);
 
 			activity[c] = gamma[c] * static_cast<ValueType>(y[c]) / _cRef[c];
 		}
+	}
+
+	/**
+	 * @brief The SIT interaction sum @f$ \sum_k \varepsilon_{ck} m_k @f$ of one component
+	 * @details The concentration [mol/m^3] stands in for the molality [mol/kg] as
+	 *          @f$ m_k = c_k / 1000 @f$, as the ionic strength does. The sum runs over the
+	 *          components of the liquid, which come first among the states.
+	 */
+	template <typename ValueType, typename StateType>
+	ValueType interactionSum(unsigned int c, StateType const* y) const
+	{
+		ValueType sum = 0.0;
+		for (unsigned int k = 0; k < _nLiquidRows; ++k)
+		{
+			const double epsilon = _sitEpsilon[c * _nComp + k];
+			if (epsilon != 0.0)
+				sum += epsilon / 1000.0 * static_cast<ValueType>(y[k]);
+		}
+		return sum;
 	}
 
 	/**
@@ -506,10 +746,71 @@ protected:
 		return kFwd * fwd - kBwd * bwd;
 	}
 
+	/**
+	 * @brief Whether the reaction acts on the liquid and on the bound states at once
+	 */
+	inline bool actsAcrossPhases() const CADET_NOEXCEPT { return (_nLiquidRows > 0) && (_nSolidRows > 0); }
+
+	/**
+	 * @brief The stoichiometry fields given, as a configuration names them
+	 */
+	const char* stoichiometryFields() const CADET_NOEXCEPT
+	{
+		if (actsAcrossPhases())
+			return "THERMO_STOICHIOMETRY and THERMO_STOICHIOMETRY_SOLID";
+		return (_nSolidRows > 0) ? "THERMO_STOICHIOMETRY_SOLID only" : "THERMO_STOICHIOMETRY only";
+	}
+
+	/**
+	 * @brief The group of the hosting model that the stoichiometry fields call for
+	 */
+	const char* fittingGroup() const CADET_NOEXCEPT
+	{
+		if (actsAcrossPhases())
+			return "cross_phase_reaction";
+		return (_nSolidRows > 0) ? "solid_reaction" : "liquid_reaction";
+	}
+
+	/**
+	 * @brief Refuses to run in a group of the hosting model that does not fit the stoichiometries
+	 * @details The solver does not tell a reaction which group it sits in, and ignores what its
+	 *          residual returns, but each group calls it in its own way. A liquid_reaction group hands
+	 *          the flux methods the NCOMP components and a solid_reaction group the bound states,
+	 *          while a cross_phase_reaction group calls the combined methods with both. A reaction in
+	 *          a group that does not fit is refused at its first evaluation, which the simulator makes
+	 *          before it integrates, instead of being left out of the simulation or run on states it
+	 *          was not written for. The one misplacement this cannot see is a reaction of one phase in
+	 *          the group of the other when there are as many bound states as components.
+	 * @param [in] combined Whether the call came through the combined methods
+	 * @param [in] nStates Number of states handed to the flux methods, unused for the combined ones
+	 * @throws InvalidParameterException if the group does not fit
+	 */
+	void requireFittingGroup(bool combined, unsigned int nStates) const
+	{
+		if (combined ? actsAcrossPhases() : (!actsAcrossPhases() && (nStates == _nLiquidRows + _nSolidRows)))
+			return;
+
+		std::string group = "cross_phase_reaction";
+		if (!combined)
+		{
+			const bool components = (nStates == static_cast<unsigned int>(_nComp));
+			const bool boundStates = (nStates == static_cast<unsigned int>(_nTotalBoundStates));
+			if (components == boundStates)
+				group = "liquid_reaction or solid_reaction";
+			else
+				group = components ? "liquid_reaction" : "solid_reaction";
+		}
+
+		throw InvalidParameterException(std::string(identifier()) + " with " + stoichiometryFields() + " belongs in a "
+			+ fittingGroup() + " group, but sits in a " + group + " group");
+	}
+
 	template <typename StateType, typename ResidualType, typename ParamType, typename FactorType>
 	int residualFluxImpl(double t, unsigned int secIdx, const ColumnPosition& colPos,
 		const unsigned int nStates, StateType const* y, ResidualType* res, const FactorType& factor, LinearBufferAllocator workSpace) const
 	{
+		requireFittingGroup(false, nStates);
+
 		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
 
 		typedef typename DoubleActivePromoter<StateType, ParamType>::type flux_t;
@@ -544,7 +845,9 @@ protected:
 	 *              = k \left[ \frac{\partial P}{\partial a_k}\frac{\gamma_k}{c^\circ_k}
 	 *              + \frac{z_k^2}{2} P \sum_i e_i \frac{\partial \ln \gamma_i}{\partial I} \right] @f]
 	 *          The first term is the direct dependence, the second is the activity coupling that
-	 *          an ideal model does not have.
+	 *          an ideal model does not have. SIT adds
+	 *          @f$ k P \frac{\ln 10}{1000} \sum_i e_i \varepsilon_{ik} @f$, the coupling through
+	 *          its interaction sum.
 	 */
 	void fluxGradient(double* grad, unsigned int r, unsigned int nStates, double const* activity,
 		double const* gamma, double dShape, double kFwd, double kBwd, double* scratch) const
@@ -579,8 +882,23 @@ protected:
 			const double dActivity = gamma[c] / _cRef[c];
 			const double halfZ2 = 0.5 * _charge[c] * _charge[c];
 
-			const double dFwd = gradFwd[c] * dActivity + halfZ2 * couplingFwd;
-			const double dBwd = gradBwd[c] * dActivity + halfZ2 * couplingBwd;
+			double dFwd = gradFwd[c] * dActivity + halfZ2 * couplingFwd;
+			double dBwd = gradBwd[c] * dActivity + halfZ2 * couplingBwd;
+
+			if ((_activityModel == ActivityModel::SIT) && (c < _nLiquidRows))
+			{
+				// dln(gamma_i)/dc_c at fixed I is ln(10) * eps_ic / 1000, between components of the liquid
+				double interactionFwd = 0.0;
+				double interactionBwd = 0.0;
+				for (unsigned int i = 0; i < _nLiquidRows; ++i)
+				{
+					const double epsilon = _sitEpsilon[i * _nComp + c];
+					interactionFwd += static_cast<double>(_expFwd.native(i, r)) * epsilon;
+					interactionBwd += static_cast<double>(_expBwd.native(i, r)) * epsilon;
+				}
+				dFwd += prodFwd * LN10 / 1000.0 * interactionFwd;
+				dBwd += prodBwd * LN10 / 1000.0 * interactionBwd;
+			}
 
 			grad[c] = kFwd * dFwd - kBwd * dBwd;
 		}
@@ -609,6 +927,8 @@ protected:
 	void jacobianFluxImpl(double t, unsigned int secIdx, const ColumnPosition& colPos, const unsigned int nStates,
 		double const* y, double factor, const RowIterator& jac, LinearBufferAllocator workSpace) const
 	{
+		requireFittingGroup(false, nStates);
+
 		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
 
 		BufferedArray<double> buffer = workSpace.array<double>(5 * nStates);
@@ -643,19 +963,122 @@ protected:
 		}
 	}
 
+	/**
+	 * @brief Adds @f$ \alpha \sum_j \nu_{ij} \varphi_j @f$ for a block of rows of the stoichiometric matrix
+	 * @param [in] firstRow First row of the block
+	 * @param [in] nRows Number of rows in the block
+	 * @param [in] alpha Factor in front of the reaction terms
+	 */
+	template <typename FluxType, typename ResidualType>
+	void addReactionTerms(unsigned int firstRow, unsigned int nRows, FluxType const* fluxes, double alpha, ResidualType* res) const
+	{
+		for (unsigned int row = 0; row < nRows; ++row)
+		{
+			for (int r = 0; r < _stoichiometry.columns(); ++r)
+				res[row] += alpha * static_cast<typename DoubleDemoter<ResidualType>::type>(_stoichiometry.native(firstRow + row, r))
+					* static_cast<typename DoubleActiveDemoter<ResidualType, FluxType>::type>(fluxes[r]);
+		}
+	}
+
+	/**
+	 * @brief Residual of a reaction across the phases
+	 * @details The liquid and the bound states are put together into one state, components
+	 *          first, so the rate is formed as in one phase. The liquid rows receive it per volume
+	 *          of liquid and the bound states per volume of solid, which is @f$ \beta @f$ times as
+	 *          much for the same amount.
+	 */
 	template <typename StateType, typename ResidualType, typename ParamType>
 	int residualCombinedImpl(double t, unsigned int secIdx, const ColumnPosition& colPos,
 		StateType const* yLiquid, StateType const* ySolid, ResidualType* resLiquid, ResidualType* resSolid,
 		double factor, LinearBufferAllocator workSpace) const
 	{
+		requireFittingGroup(true, 0);
+
+		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
+
+		typedef typename DoubleActivePromoter<StateType, ParamType>::type flux_t;
+
+		const unsigned int nStates = _nLiquidRows + _nSolidRows;
+		BufferedArray<flux_t> fluxes = workSpace.array<flux_t>(maxNumReactions());
+		BufferedArray<flux_t> state = workSpace.array<flux_t>(nStates);
+		BufferedArray<flux_t> gamma = workSpace.array<flux_t>(nStates);
+		BufferedArray<flux_t> activity = workSpace.array<flux_t>(nStates);
+
+		flux_t* const y = static_cast<flux_t*>(state);
+		std::copy(yLiquid, yLiquid + _nLiquidRows, y);
+		std::copy(ySolid, ySolid + _nSolidRows, y + _nLiquidRows);
+
+		computeActivities<flux_t>(nStates, y, static_cast<flux_t*>(gamma), static_cast<flux_t*>(activity));
+
+		// Rapid equilibrium is rejected for reactions on bound states, so every reaction here is kinetic
+		for (int r = 0; r < _stoichiometry.columns(); ++r)
+			fluxes[r] = reactionFlux<flux_t>(r, nStates, static_cast<flux_t*>(activity), p);
+
+		addReactionTerms(0, _nLiquidRows, static_cast<flux_t*>(fluxes), factor, resLiquid);
+		addReactionTerms(_nLiquidRows, _nSolidRows, static_cast<flux_t*>(fluxes), factor * _phaseRatio, resSolid);
+
 		return 0;
 	}
 
+	/**
+	 * @brief Analytic Jacobian of a reaction across the phases
+	 * @details The gradient of a rate runs over the liquid and the bound states alike. Their rows
+	 *          lie in two blocks of the cell Jacobian, and the columns of both begin with the
+	 *          liquid, followed by the bound states.
+	 */
 	template <typename RowIteratorLiquid, typename RowIteratorSolid>
 	void jacobianCombinedImpl(double t, unsigned int secIdx, const ColumnPosition& colPos, double const* yLiquid,
 		double const* ySolid, double factor, const RowIteratorLiquid& jacLiquid, const RowIteratorSolid& jacSolid,
 		LinearBufferAllocator workSpace) const
 	{
+		requireFittingGroup(true, 0);
+
+		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
+
+		const unsigned int nStates = _nLiquidRows + _nSolidRows;
+		BufferedArray<double> buffer = workSpace.array<double>(6 * nStates);
+		double* const y = static_cast<double*>(buffer);
+		double* const gamma = y + nStates;
+		double* const activity = gamma + nStates;
+		double* const grad = activity + nStates;
+		double* const scratch = grad + nStates;
+
+		std::copy(yLiquid, yLiquid + _nLiquidRows, y);
+		std::copy(ySolid, ySolid + _nSolidRows, y + _nLiquidRows);
+
+		double dShape = 0.0;
+		prepareJacobianState(nStates, y, gamma, activity, dShape);
+
+		for (int r = 0; r < _stoichiometry.columns(); ++r)
+		{
+			const double kFwd = static_cast<double>(p->kFwd[r]);
+			const double kBwd = kFwd / static_cast<double>(p->kEq[r]);
+
+			fluxGradient(grad, r, nStates, activity, gamma, dShape, kFwd, kBwd, scratch);
+
+			RowIteratorLiquid curLiquid = jacLiquid;
+			for (unsigned int row = 0; row < _nLiquidRows; ++row, ++curLiquid)
+			{
+				const double colFactor = static_cast<double>(_stoichiometry.native(row, r)) * factor;
+				if (colFactor == 0.0)
+					continue;
+
+				for (unsigned int col = 0; col < nStates; ++col)
+					curLiquid[static_cast<int>(col) - static_cast<int>(row)] += colFactor * grad[col];
+			}
+
+			// A bound state sits _nLiquidRows rows further down in the cell than its index
+			RowIteratorSolid curSolid = jacSolid;
+			for (unsigned int row = 0; row < _nSolidRows; ++row, ++curSolid)
+			{
+				const double colFactor = static_cast<double>(_stoichiometry.native(_nLiquidRows + row, r)) * factor * _phaseRatio;
+				if (colFactor == 0.0)
+					continue;
+
+				for (unsigned int col = 0; col < nStates; ++col)
+					curSolid[static_cast<int>(col) - static_cast<int>(_nLiquidRows + row)] += colFactor * grad[col];
+			}
+		}
 	}
 
 	/**
