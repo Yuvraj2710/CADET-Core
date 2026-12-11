@@ -133,7 +133,10 @@ namespace cell
 
 		// Binding
 		if (wantRes)
+		{
+			std::fill_n(res, params.nTotalBound, ResidualType(0.0));
 			bindingFlux(t, secIdx, colPos, y, res, params, buffer, typename ParamSens<ParamType>::enabled());
+		}
 
 		if (wantJac)
 		{

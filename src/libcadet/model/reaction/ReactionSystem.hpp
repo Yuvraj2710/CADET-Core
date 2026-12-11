@@ -512,6 +512,26 @@ struct ReactionSystem
             }
         }
 
+        /**
+         * @brief Passes the external functions to the reaction models of every phase
+         * @details An externally dependent reaction model (@c EXT_ prefix) looks its external
+         *          functions up in what it is given here, so a unit operation has to call this
+         *          for each of its reaction systems, next to setting them for its binding models.
+         * @param extFuns Pointer to array of IExternalFunction objects of size @p size
+         * @param size Number of elements in the IExternalFunction array @p extFuns
+         */
+        void setExternalFunctions(IExternalFunction** extFuns, unsigned int size)
+        {
+            for (auto& phasePair : _phaseMap)
+            {
+                for (IDynamicReactionModel* reaction : phasePair.second.dynReactions)
+                {
+                    if (reaction)
+                        reaction->setExternalFunctions(extFuns, size);
+                }
+            }
+        }
+
         void getAllParameterValues(std::unordered_map<ParameterId, double>& data)
         {
             for (const auto& phasePair : _phaseMap)
