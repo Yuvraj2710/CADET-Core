@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <cmath>
 
@@ -53,7 +54,9 @@
  rate law cannot drift away from the equilibrium it is supposed to approach.
  Supply K(T) and k^f(T) already evaluated at the operating temperature; the
  transport solver has no energy balance, so the temperature is a configuration
- value rather than a state variable (see THERMO_TEMPERATURE below).
+ value rather than a state variable (see THERMO_TEMPERATURE below). For a
+ temperature that changes from one section to the next, give one value per
+ reaction in each section, section by section.
 */
 
 namespace cadet
@@ -66,16 +69,23 @@ inline const char* ThermodynamicReactionParamHandler::identifier() CADET_NOEXCEP
 
 inline bool ThermodynamicReactionParamHandler::validateConfig(unsigned int nReactions, unsigned int nComp, unsigned int const* nBoundStates)
 {
-	if ((kFwd().size() < nReactions) || (kEq().size() < nReactions))
-		throw InvalidParameterException("THERMO_KFWD and THERMO_KEQ have to have as many elements as there are reactions (" + std::to_string(nReactions) + ")");
+	// One value per reaction, or one per reaction in each section, section by section
+	const auto requireReactionSlices = [nReactions](const std::string& name, std::size_t size)
+	{
+		if ((size == 0) || (size % nReactions != 0))
+			throw InvalidParameterException(name + " has to have one element per reaction (" + std::to_string(nReactions)
+				+ "), or one per reaction in each section, but has " + std::to_string(size));
+	};
+	requireReactionSlices("THERMO_KFWD", kFwd().size());
+	requireReactionSlices("THERMO_KEQ", kEq().size());
 
 	// k^r = k^f / K is evaluated on every residual call, so a non-positive K is
 	// rejected here rather than producing a division by zero deep in the solver.
 	const std::vector<active>& equilibrium = kEq().get();
-	for (unsigned int r = 0; r < nReactions; ++r)
+	for (std::size_t i = 0; i < equilibrium.size(); ++i)
 	{
-		if (static_cast<double>(equilibrium[r]) <= 0.0)
-			throw InvalidParameterException("THERMO_KEQ has to be positive, but element " + std::to_string(r) + " is " + std::to_string(static_cast<double>(equilibrium[r])));
+		if (static_cast<double>(equilibrium[i]) <= 0.0)
+			throw InvalidParameterException("THERMO_KEQ has to be positive, but element " + std::to_string(i) + " is " + std::to_string(static_cast<double>(equilibrium[i])));
 	}
 
 	return true;
@@ -85,6 +95,12 @@ inline const char* ExtThermodynamicReactionParamHandler::identifier() CADET_NOEX
 
 inline bool ExtThermodynamicReactionParamHandler::validateConfig(unsigned int nReactions, unsigned int nComp, unsigned int const* nBoundStates)
 {
+	// The external function varies these over time, so they take no values per section. The
+	// handler evaluates every element into a cache that holds one per reaction.
+	if ((kFwd().size() != nReactions) || (kEq().size() != nReactions) || !kFwd().allSameSize() || !kEq().allSameSize())
+		throw InvalidParameterException("EXT_THERMO_KFWD and EXT_THERMO_KEQ, and their _T, _TT and _TTT coefficients, have to have one element per reaction ("
+			+ std::to_string(nReactions) + ")");
+
 	return true;
 }
 
@@ -158,6 +174,48 @@ namespace
 			},
 			nCols
 		);
+	}
+
+	/**
+	 * @brief Registers a reaction dependent parameter given for each section by reaction and section
+	 * @details The parameter handler registers every element as a reaction of its own, which holds
+	 *          for one value per reaction. With one per reaction in each section, section by section,
+	 *          element @f$ s n_{reac} + r @f$ is reaction @f$ r @f$ in section @f$ s @f$.
+	 * @param [in] values Values of the parameter, one per reaction or one per reaction in each section
+	 * @param [in] nReactions Number of reactions
+	 */
+	inline void registerReactionSectionParam(std::unordered_map<ParameterId, active*>& parameters, UnitOpIdx unitOpIdx,
+		ParticleTypeIdx parTypeIdx, const std::string& paramName, std::vector<active>& values, unsigned int nReactions)
+	{
+		if (values.size() <= nReactions)
+			return;
+
+		const cadet::StringHash hashName = cadet::hashStringRuntime(paramName);
+		for (unsigned int i = 0; i < values.size(); ++i)
+			parameters.erase(cadet::makeParamId(hashName, unitOpIdx, cadet::CompIndep, parTypeIdx, cadet::BoundStateIndep, i, cadet::SectionIndep));
+
+		cadet::registerParam2DArray(parameters, values, [=](bool multi, unsigned int sec, unsigned int r)
+			{
+				return cadet::makeParamId(hashName, unitOpIdx, cadet::CompIndep, parTypeIdx, cadet::BoundStateIndep, r, sec);
+			},
+			nReactions
+		);
+	}
+
+	/**
+	 * @brief Reads a field that holds one value for all sections or one for each
+	 * @param [in] defaultValue Value for all sections if the field is not given
+	 */
+	inline std::vector<double> readSectionValues(IParameterProvider& paramProvider, const std::string& name, double defaultValue)
+	{
+		if (!paramProvider.exists(name))
+			return std::vector<double>(1, defaultValue);
+
+		std::vector<double> values = paramProvider.getDoubleArray(name);
+		if (values.empty())
+			throw InvalidParameterException(name + " has to hold one value for all sections, or one for each, but is empty");
+
+		return values;
 	}
 
 	inline ActivityModel parseActivityModel(const std::string& name)
@@ -317,6 +375,10 @@ namespace
  *          (@c THERMO_PHASE_RATIO), so that what one phase loses the other gains. Rapid
  *          equilibrium is available in the liquid only, as the hosting models implement it there.
  *
+ *          K, k^f and the Debye-Hueckel coefficients hold for every section of the simulation or
+ *          are given for each, so that a run can follow a temperature that changes from one
+ *          section to the next. Each evaluation takes the values of the section it is called in.
+ *
  *          Internally the rows of the stoichiometric and exponent matrices run over the states
  *          the reaction acts on: the components of the liquid, if any, followed by the bound
  *          states, if any.
@@ -327,7 +389,7 @@ class ThermodynamicReactionBase : public DynamicReactionModelBase
 public:
 
 	ThermodynamicReactionBase() : _nLiquidRows(0), _nSolidRows(0), _phaseRatio(1.0), _activityModel(ActivityModel::Ideal),
-		_dhA(DefaultDebyeHueckelA), _dhKappa(DefaultDebyeHueckelB * DefaultIonDiameter), _ionicStrengthBg(0.0), _temperature(298.15) { }
+		_dhA(1, DefaultDebyeHueckelA), _dhKappa(1, DefaultDebyeHueckelB * DefaultIonDiameter), _ionicStrengthBg(0.0), _nSections(1) { }
 
 	virtual ~ThermodynamicReactionBase() CADET_NOEXCEPT { }
 
@@ -445,18 +507,59 @@ protected:
 	std::vector<double> _cRef;   //!< Reference concentration of each state [mol/m^3 of its phase]
 
 	ActivityModel _activityModel;
-	double _dhA;             //!< Debye-Hueckel A parameter
-	double _dhKappa;         //!< Product of the Debye-Hueckel B parameter and the ion diameter
+	std::vector<double> _dhA;     //!< Debye-Hueckel A parameter, for all sections or for each
+	std::vector<double> _dhKappa; //!< Product of the Debye-Hueckel B parameter and the ion diameter, for all sections or for each
 	std::vector<double> _sitEpsilon; //!< SIT interaction coefficients, NCOMP x NCOMP row-major [kg/mol]
 	double _ionicStrengthBg; //!< Background ionic strength [mol/m^3]
-	double _temperature;     //!< Operating temperature [K], used to report activity model validity
+	unsigned int _nSections; //!< Number of sections the fields given per section hold values for, 1 without any
+
+	/**
+	 * @brief The values of the section an evaluation is called in
+	 */
+	struct SectionValues
+	{
+		unsigned int kFwdOffset; //!< Index of the section's first forward rate constant
+		unsigned int kEqOffset;  //!< Index of the section's first equilibrium constant
+		double dhA;              //!< Debye-Hueckel A parameter
+		double dhKappa;          //!< Product of the Debye-Hueckel B parameter and the ion diameter
+	};
 
 	inline int maxNumReactions() const CADET_NOEXCEPT { return _stoichiometry.columns(); }
+
+	/**
+	 * @brief Selects the values of a section
+	 * @details The solver does not tell a reaction how many sections the simulation has, so a
+	 *          configuration with values for too few is refused once it reaches one it lacks.
+	 * @param [in] secIdx Index of the section
+	 * @throws InvalidParameterException if the fields given per section have no values for it
+	 */
+	SectionValues sectionValues(unsigned int secIdx) const
+	{
+		if (_nSections == 1)
+			return SectionValues{0, 0, _dhA[0], _dhKappa[0]};
+
+		if (secIdx >= _nSections)
+			throw InvalidParameterException(std::string(identifier()) + " has values for " + std::to_string(_nSections)
+				+ " sections, but the simulation reaches section " + std::to_string(secIdx) + ", counting from 0");
+
+		const unsigned int nReac = _stoichiometry.columns();
+		return SectionValues{
+			(_paramHandler.kFwd().size() > nReac) ? secIdx * nReac : 0,
+			(_paramHandler.kEq().size() > nReac) ? secIdx * nReac : 0,
+			_dhA[(_dhA.size() > 1) ? secIdx : 0],
+			_dhKappa[(_dhKappa.size() > 1) ? secIdx : 0]
+		};
+	}
 
 	virtual bool configureImpl(IParameterProvider& paramProvider, UnitOpIdx unitOpIdx, ParticleTypeIdx parTypeIdx)
 	{
 		_paramHandler.configure(paramProvider, maxNumReactions(), _nComp, _nBoundStates);
 		_paramHandler.registerParameters(_parameters, unitOpIdx, parTypeIdx, _nComp, _nBoundStates);
+		if constexpr (std::is_same_v<ParamHandler_t, ThermodynamicReactionParamHandler>)
+		{
+			registerReactionSectionParam(_parameters, unitOpIdx, parTypeIdx, "THERMO_KFWD", _paramHandler.kFwd().get(), maxNumReactions());
+			registerReactionSectionParam(_parameters, unitOpIdx, parTypeIdx, "THERMO_KEQ", _paramHandler.kEq().get(), maxNumReactions());
+		}
 
 		// Elementary kinetics are the default: a reactant enters the forward rate with its
 		// own stoichiometric coefficient, a product enters the backward rate with its own.
@@ -540,23 +643,51 @@ protected:
 		if (_ionicStrengthBg < 0.0)
 			throw InvalidParameterException("THERMO_IONIC_STRENGTH_BG has to be non-negative, but is " + std::to_string(_ionicStrengthBg));
 
-		_temperature = paramProvider.exists("THERMO_TEMPERATURE")
-			? paramProvider.getDouble("THERMO_TEMPERATURE") : 298.15;
-		if (_temperature <= 0.0)
-			throw InvalidParameterException("THERMO_TEMPERATURE has to be positive, but is " + std::to_string(_temperature));
+		// The temperature is reported only: K, k^f and the Debye-Hueckel coefficients come evaluated at it
+		const std::vector<double> temperature = readSectionValues(paramProvider, "THERMO_TEMPERATURE", 298.15);
+		for (std::size_t i = 0; i < temperature.size(); ++i)
+		{
+			if (temperature[i] <= 0.0)
+				throw InvalidParameterException("THERMO_TEMPERATURE has to be positive, but "
+					+ ((temperature.size() > 1) ? "element " + std::to_string(i) + " is " : std::string("is ")) + std::to_string(temperature[i]));
+		}
 
-		_dhA = paramProvider.exists("THERMO_DH_A") ? paramProvider.getDouble("THERMO_DH_A") : DefaultDebyeHueckelA;
-		const double dhB = paramProvider.exists("THERMO_DH_B") ? paramProvider.getDouble("THERMO_DH_B") : DefaultDebyeHueckelB;
+		_dhA = readSectionValues(paramProvider, "THERMO_DH_A", DefaultDebyeHueckelA);
+		const std::vector<double> dhB = readSectionValues(paramProvider, "THERMO_DH_B", DefaultDebyeHueckelB);
 		const double ionDiameter = paramProvider.exists("THERMO_DH_A_ION") ? paramProvider.getDouble("THERMO_DH_A_ION") : DefaultIonDiameter;
-		_dhKappa = dhB * ionDiameter;
+		_dhKappa.resize(dhB.size());
+		std::transform(dhB.begin(), dhB.end(), _dhKappa.begin(), [=](double b) { return b * ionDiameter; });
 
 		_sitEpsilon.assign(_nComp * _nComp, 0.0);
 		if (_activityModel == ActivityModel::SIT)
 		{
 			// The NEA keeps B a at 1.5 at every temperature and lets epsilon absorb the rest
-			_dhKappa = paramProvider.exists("THERMO_SIT_BA") ? paramProvider.getDouble("THERMO_SIT_BA") : DefaultSitBa;
+			_dhKappa.assign(1, paramProvider.exists("THERMO_SIT_BA") ? paramProvider.getDouble("THERMO_SIT_BA") : DefaultSitBa);
 			_sitEpsilon = readInteractionMatrix(paramProvider, "THERMO_SIT_EPSILON");
 		}
+
+		// The fields given per section have to agree on the number of sections
+		_nSections = 1;
+		std::string sectionsGivenBy;
+		const auto countSections = [&](const std::string& name, std::size_t nSections)
+		{
+			if (nSections <= 1)
+				return;
+
+			if (_nSections == 1)
+			{
+				_nSections = static_cast<unsigned int>(nSections);
+				sectionsGivenBy = name;
+			}
+			else if (nSections != _nSections)
+				throw InvalidParameterException(name + " has values for " + std::to_string(nSections) + " sections, but " + sectionsGivenBy
+					+ " for " + std::to_string(_nSections) + ". A field holds for every section, or gives values for each");
+		};
+		countSections("THERMO_KFWD", _paramHandler.kFwd().size() / nReac);
+		countSections("THERMO_KEQ", _paramHandler.kEq().size() / nReac);
+		countSections("THERMO_TEMPERATURE", temperature.size());
+		countSections("THERMO_DH_A", _dhA.size());
+		countSections("THERMO_DH_B", dhB.size());
 
 		if (_activityModel != ActivityModel::Ideal)
 		{
@@ -570,9 +701,11 @@ protected:
 
 			// The default A and B hold for water at 25 degC. Away from that the coefficients
 			// themselves shift, which this model does not track.
-			if (!paramProvider.exists("THERMO_DH_A") && (std::abs(_temperature - 298.15) > 5.0))
-				LOG(Warning) << identifier() << ": THERMO_TEMPERATURE is " << _temperature << " K but the default "
-					"Debye-Hueckel coefficient is the 25 degC value for water. Supply THERMO_DH_A for this temperature.";
+			const auto away = std::find_if(temperature.begin(), temperature.end(), [](double T) { return std::abs(T - 298.15) > 5.0; });
+			if (!paramProvider.exists("THERMO_DH_A") && (away != temperature.end()))
+				LOG(Warning) << identifier() << ": THERMO_TEMPERATURE is " << *away << " K"
+					<< ((temperature.size() > 1) ? " in section " + std::to_string(away - temperature.begin()) : std::string())
+					<< " but the default Debye-Hueckel coefficient is the 25 degC value for water. Supply THERMO_DH_A for this temperature.";
 		}
 
 		return true;
@@ -675,9 +808,10 @@ protected:
 	 *          strength is formed once from the whole local composition, so every reaction in
 	 *          the cell sees the same @f$ I @f$. Bound states have no charge and stay ideal.
 	 * @param [in] nStates Number of states, all rows of the reaction
+	 * @param [in] sec Values of the current section
 	 */
 	template <typename ValueType, typename StateType>
-	void computeActivities(unsigned int nStates, StateType const* y, ValueType* gamma, ValueType* activity) const
+	void computeActivities(unsigned int nStates, StateType const* y, const SectionValues& sec, ValueType* gamma, ValueType* activity) const
 	{
 		if (_activityModel == ActivityModel::Ideal)
 		{
@@ -697,16 +831,16 @@ protected:
 		}
 
 		// Debye-Hueckel, Davies and SIT are all formulated on a molar ionic strength
-		const ValueType shape = activityShape<ValueType>(_activityModel, ionicStrength / 1000.0, _dhKappa);
+		const ValueType shape = activityShape<ValueType>(_activityModel, ionicStrength / 1000.0, sec.dhKappa);
 
 		for (unsigned int c = 0; c < nStates; ++c)
 		{
 			if ((_activityModel == ActivityModel::SIT) && (c < _nLiquidRows))
-				gamma[c] = adExp(-LN10 * _dhA * _charge[c] * _charge[c] * shape + LN10 * interactionSum<ValueType>(c, y));
+				gamma[c] = adExp(-LN10 * sec.dhA * _charge[c] * _charge[c] * shape + LN10 * interactionSum<ValueType>(c, y));
 			else if (_charge[c] == 0.0)
 				gamma[c] = 1.0;
 			else
-				gamma[c] = adExp(-LN10 * _dhA * _charge[c] * _charge[c] * shape);
+				gamma[c] = adExp(-LN10 * sec.dhA * _charge[c] * _charge[c] * shape);
 
 			activity[c] = gamma[c] * static_cast<ValueType>(y[c]) / _cRef[c];
 		}
@@ -735,10 +869,11 @@ protected:
 	 * @brief Computes the net flux of one reaction from its activities
 	 */
 	template <typename FluxType, typename ActivityType, typename ParamsHandle>
-	FluxType reactionFlux(unsigned int r, unsigned int nStates, ActivityType const* activity, const ParamsHandle& p) const
+	FluxType reactionFlux(unsigned int r, unsigned int nStates, ActivityType const* activity, const ParamsHandle& p,
+		const SectionValues& sec) const
 	{
-		const FluxType kFwd = static_cast<FluxType>(p->kFwd[r]);
-		const FluxType kBwd = kFwd / static_cast<FluxType>(p->kEq[r]);
+		const FluxType kFwd = static_cast<FluxType>(p->kFwd[sec.kFwdOffset + r]);
+		const FluxType kBwd = kFwd / static_cast<FluxType>(p->kEq[sec.kEqOffset + r]);
 
 		const FluxType fwd = powerProduct<FluxType>(r, nStates, _expFwd, activity);
 		const FluxType bwd = powerProduct<FluxType>(r, nStates, _expBwd, activity);
@@ -811,6 +946,7 @@ protected:
 	{
 		requireFittingGroup(false, nStates);
 
+		const SectionValues sec = sectionValues(secIdx);
 		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
 
 		typedef typename DoubleActivePromoter<StateType, ParamType>::type flux_t;
@@ -819,7 +955,7 @@ protected:
 		BufferedArray<flux_t> gamma = workSpace.array<flux_t>(nStates);
 		BufferedArray<flux_t> activity = workSpace.array<flux_t>(nStates);
 
-		computeActivities<flux_t>(nStates, y, static_cast<flux_t*>(gamma), static_cast<flux_t*>(activity));
+		computeActivities<flux_t>(nStates, y, sec, static_cast<flux_t*>(gamma), static_cast<flux_t*>(activity));
 
 		for (int r = 0; r < _stoichiometry.columns(); ++r)
 		{
@@ -829,7 +965,7 @@ protected:
 				continue;
 			}
 
-			fluxes[r] = reactionFlux<flux_t>(r, nStates, static_cast<flux_t*>(activity), p);
+			fluxes[r] = reactionFlux<flux_t>(r, nStates, static_cast<flux_t*>(activity), p, sec);
 		}
 
 		_stoichiometry.multiplyVector(static_cast<flux_t*>(fluxes), factor, res);
@@ -850,7 +986,7 @@ protected:
 	 *          its interaction sum.
 	 */
 	void fluxGradient(double* grad, unsigned int r, unsigned int nStates, double const* activity,
-		double const* gamma, double dShape, double kFwd, double kBwd, double* scratch) const
+		double const* gamma, double dShape, double dhA, double kFwd, double kBwd, double* scratch) const
 	{
 		double* const gradFwd = scratch;
 		double* const gradBwd = scratch + nStates;
@@ -873,7 +1009,7 @@ protected:
 		}
 
 		// dln(gamma_i)/dI = -ln(10) * A * z_i^2 * g'(I_M) / 1000, with I in mol/m^3
-		const double dLnGammaFactor = -LN10 * _dhA * dShape / 1000.0;
+		const double dLnGammaFactor = -LN10 * dhA * dShape / 1000.0;
 		const double couplingFwd = prodFwd * dLnGammaFactor * chargeWeightFwd;
 		const double couplingBwd = prodBwd * dLnGammaFactor * chargeWeightBwd;
 
@@ -907,10 +1043,10 @@ protected:
 	/**
 	 * @brief Prepares the double precision activity state the Jacobian routines share
 	 */
-	void prepareJacobianState(unsigned int nStates, double const* y, double* gamma, double* activity,
-		double& dShape) const
+	void prepareJacobianState(unsigned int nStates, double const* y, const SectionValues& sec, double* gamma,
+		double* activity, double& dShape) const
 	{
-		computeActivities<double>(nStates, y, gamma, activity);
+		computeActivities<double>(nStates, y, sec, gamma, activity);
 
 		dShape = 0.0;
 		if (_activityModel == ActivityModel::Ideal)
@@ -920,7 +1056,7 @@ protected:
 		for (unsigned int c = 0; c < nStates; ++c)
 			ionicStrength += 0.5 * _charge[c] * _charge[c] * y[c];
 
-		dShape = activityShapeDerivative(_activityModel, ionicStrength / 1000.0, _dhKappa);
+		dShape = activityShapeDerivative(_activityModel, ionicStrength / 1000.0, sec.dhKappa);
 	}
 
 	template <typename RowIterator>
@@ -929,6 +1065,7 @@ protected:
 	{
 		requireFittingGroup(false, nStates);
 
+		const SectionValues sec = sectionValues(secIdx);
 		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
 
 		BufferedArray<double> buffer = workSpace.array<double>(5 * nStates);
@@ -938,17 +1075,17 @@ protected:
 		double* const scratch = grad + nStates;
 
 		double dShape = 0.0;
-		prepareJacobianState(nStates, y, gamma, activity, dShape);
+		prepareJacobianState(nStates, y, sec, gamma, activity, dShape);
 
 		for (int r = 0; r < _stoichiometry.columns(); ++r)
 		{
 			if (_reactionQuasistationarity[r])
 				continue;
 
-			const double kFwd = static_cast<double>(p->kFwd[r]);
-			const double kBwd = kFwd / static_cast<double>(p->kEq[r]);
+			const double kFwd = static_cast<double>(p->kFwd[sec.kFwdOffset + r]);
+			const double kBwd = kFwd / static_cast<double>(p->kEq[sec.kEqOffset + r]);
 
-			fluxGradient(grad, r, nStates, activity, gamma, dShape, kFwd, kBwd, scratch);
+			fluxGradient(grad, r, nStates, activity, gamma, dShape, sec.dhA, kFwd, kBwd, scratch);
 
 			RowIterator curJac = jac;
 			for (unsigned int row = 0; row < nStates; ++row, ++curJac)
@@ -994,6 +1131,7 @@ protected:
 	{
 		requireFittingGroup(true, 0);
 
+		const SectionValues sec = sectionValues(secIdx);
 		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
 
 		typedef typename DoubleActivePromoter<StateType, ParamType>::type flux_t;
@@ -1008,11 +1146,11 @@ protected:
 		std::copy(yLiquid, yLiquid + _nLiquidRows, y);
 		std::copy(ySolid, ySolid + _nSolidRows, y + _nLiquidRows);
 
-		computeActivities<flux_t>(nStates, y, static_cast<flux_t*>(gamma), static_cast<flux_t*>(activity));
+		computeActivities<flux_t>(nStates, y, sec, static_cast<flux_t*>(gamma), static_cast<flux_t*>(activity));
 
 		// Rapid equilibrium is rejected for reactions on bound states, so every reaction here is kinetic
 		for (int r = 0; r < _stoichiometry.columns(); ++r)
-			fluxes[r] = reactionFlux<flux_t>(r, nStates, static_cast<flux_t*>(activity), p);
+			fluxes[r] = reactionFlux<flux_t>(r, nStates, static_cast<flux_t*>(activity), p, sec);
 
 		addReactionTerms(0, _nLiquidRows, static_cast<flux_t*>(fluxes), factor, resLiquid);
 		addReactionTerms(_nLiquidRows, _nSolidRows, static_cast<flux_t*>(fluxes), factor * _phaseRatio, resSolid);
@@ -1033,6 +1171,7 @@ protected:
 	{
 		requireFittingGroup(true, 0);
 
+		const SectionValues sec = sectionValues(secIdx);
 		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
 
 		const unsigned int nStates = _nLiquidRows + _nSolidRows;
@@ -1047,14 +1186,14 @@ protected:
 		std::copy(ySolid, ySolid + _nSolidRows, y + _nLiquidRows);
 
 		double dShape = 0.0;
-		prepareJacobianState(nStates, y, gamma, activity, dShape);
+		prepareJacobianState(nStates, y, sec, gamma, activity, dShape);
 
 		for (int r = 0; r < _stoichiometry.columns(); ++r)
 		{
-			const double kFwd = static_cast<double>(p->kFwd[r]);
-			const double kBwd = kFwd / static_cast<double>(p->kEq[r]);
+			const double kFwd = static_cast<double>(p->kFwd[sec.kFwdOffset + r]);
+			const double kBwd = kFwd / static_cast<double>(p->kEq[sec.kEqOffset + r]);
 
-			fluxGradient(grad, r, nStates, activity, gamma, dShape, kFwd, kBwd, scratch);
+			fluxGradient(grad, r, nStates, activity, gamma, dShape, sec.dhA, kFwd, kBwd, scratch);
 
 			RowIteratorLiquid curLiquid = jacLiquid;
 			for (unsigned int row = 0; row < _nLiquidRows; ++row, ++curLiquid)
@@ -1092,12 +1231,13 @@ protected:
 		const unsigned int nStates, StateType const* y, ResidualType* res, unsigned int& eqIdx,
 		LinearBufferAllocator workSpace) const
 	{
+		const SectionValues sec = sectionValues(secIdx);
 		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
 
 		BufferedArray<ResidualType> gamma = workSpace.array<ResidualType>(nStates);
 		BufferedArray<ResidualType> activity = workSpace.array<ResidualType>(nStates);
 
-		computeActivities<ResidualType>(nStates, y, static_cast<ResidualType*>(gamma), static_cast<ResidualType*>(activity));
+		computeActivities<ResidualType>(nStates, y, sec, static_cast<ResidualType*>(gamma), static_cast<ResidualType*>(activity));
 
 		for (int r = 0; r < _stoichiometry.columns(); ++r)
 		{
@@ -1108,7 +1248,7 @@ protected:
 			const ResidualType fwd = powerProduct<ResidualType>(r, nStates, _expFwd, a);
 			const ResidualType bwd = powerProduct<ResidualType>(r, nStates, _expBwd, a);
 
-			res[eqIdx] = fwd - bwd / static_cast<ResidualType>(p->kEq[r]);
+			res[eqIdx] = fwd - bwd / static_cast<ResidualType>(p->kEq[sec.kEqOffset + r]);
 			++eqIdx;
 		}
 
@@ -1120,6 +1260,7 @@ protected:
 		double const* y, unsigned int& eqIdx, unsigned int eqRowOffset, const RowIterator& jac,
 		LinearBufferAllocator workSpace) const
 	{
+		const SectionValues sec = sectionValues(secIdx);
 		typename ParamHandler_t::ParamsHandle const p = _paramHandler.update(t, secIdx, colPos, _nComp, _nBoundStates, workSpace);
 
 		BufferedArray<double> buffer = workSpace.array<double>(5 * nStates);
@@ -1129,7 +1270,7 @@ protected:
 		double* const scratch = grad + nStates;
 
 		double dShape = 0.0;
-		prepareJacobianState(nStates, y, gamma, activity, dShape);
+		prepareJacobianState(nStates, y, sec, gamma, activity, dShape);
 
 		for (int r = 0; r < _stoichiometry.columns(); ++r)
 		{
@@ -1138,8 +1279,8 @@ protected:
 
 			// The constraint is the flux scaled by 1/k^f, so the same gradient applies with
 			// a unit forward and an inverse equilibrium coefficient.
-			fluxGradient(grad, r, nStates, activity, gamma, dShape,
-				1.0, 1.0 / static_cast<double>(p->kEq[r]), scratch);
+			fluxGradient(grad, r, nStates, activity, gamma, dShape, sec.dhA,
+				1.0, 1.0 / static_cast<double>(p->kEq[sec.kEqOffset + r]), scratch);
 
 			RowIterator curJac = jac + eqIdx;
 			const unsigned int row = eqRowOffset + eqIdx;

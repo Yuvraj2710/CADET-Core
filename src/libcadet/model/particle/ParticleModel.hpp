@@ -184,6 +184,14 @@ namespace cadet
 			inline IBindingModel* getBinding() const CADET_NOEXCEPT { return _binding; }
 			inline bool bindingParDep() const CADET_NOEXCEPT { return _bindingParDep; }
 			inline const ReactionSystem* getReaction() const CADET_NOEXCEPT { return &_reaction; }
+
+			/**
+			 * @brief Passes the external functions to the reaction models of this particle type
+			 * @details The unit operation passes them to the binding model itself.
+			 * @param [in] extFuns Pointer to array of IExternalFunction objects of size @p size
+			 * @param [in] size Number of elements in the IExternalFunction array @p extFuns
+			 */
+			inline void setReactionExternalFunctions(IExternalFunction** extFuns, unsigned int size) { _reaction.setExternalFunctions(extFuns, size); }
 			inline bool reactionParDep() const CADET_NOEXCEPT { return _reactionParDep; }
 
 			virtual inline const active& getPorosity() const CADET_NOEXCEPT = 0;

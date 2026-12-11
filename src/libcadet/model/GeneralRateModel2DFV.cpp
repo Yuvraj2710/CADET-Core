@@ -2238,6 +2238,13 @@ void GeneralRateModel2DFV::setExternalFunctions(IExternalFunction** extFuns, uns
 		if (bm)
 			bm->setExternalFunctions(extFuns, size);
 	}
+
+	_reaction.setExternalFunctions(extFuns, size);
+	for (ReactionSystem* reactions : _reacParticle)
+	{
+		if (reactions)
+			reactions->setExternalFunctions(extFuns, size);
+	}
 }
 
 unsigned int GeneralRateModel2DFV::localOutletComponentIndex(unsigned int port) const CADET_NOEXCEPT

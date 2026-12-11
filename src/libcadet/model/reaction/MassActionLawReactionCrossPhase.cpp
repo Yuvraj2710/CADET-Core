@@ -89,7 +89,9 @@ namespace cadet
 				const cadet::StringHash hashName = cadet::hashStringRuntime(paramName);
 				cadet::registerParam2DArray(parameters, mat.data(), mat.elements(), [=](bool multi, unsigned int row, unsigned int col)
 					{
-						const unsigned int comp = std::lower_bound(boundOffset, boundOffset + nComp, row) - boundOffset;
+						// The bound state belongs to the last component whose bound states start at or before
+						// it, which passes over components without bound states
+						const unsigned int comp = std::upper_bound(boundOffset, boundOffset + nComp, row) - boundOffset - 1;
 						const unsigned int bnd = row - boundOffset[comp];
 						return cadet::makeParamId(hashName, unitOpIdx, comp, parTypeIdx, bnd, col, cadet::SectionIndep);
 					},
